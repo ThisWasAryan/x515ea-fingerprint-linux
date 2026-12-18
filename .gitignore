@@ -4,4 +4,5 @@ build/
 *.so.*
 *.pgm
 *.png
+!assets/*.png
 .DS_Store

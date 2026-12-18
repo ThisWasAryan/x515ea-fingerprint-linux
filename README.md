@@ -4,6 +4,8 @@ Working Linux (`libfprint` + `fprintd`) press-mode driver for the **square lie-f
 
 This library is installed in `/opt/elan3087/lib` and loaded **only by `fprintd`** via a systemd drop-in—your distribution's `libfprint` package stays untouched and rollback takes one command.
 
+![ELAN eFSA80SC noise rejection and ridge enhancement pipeline](assets/processing_pipeline.png)
+
 ---
 
 ## Why Square / Lie-Flat ELAN SPI Sensors Fail on Stock Linux
@@ -40,8 +42,17 @@ Patch: [patches/0001-elan3087-press-mode.patch](patches/0001-elan3087-press-mode
    - Legacy stored prints without embedded enhanced frames remain supported via symmetric `sigfm_match_score()` fallback (`score ≥ 80` or `25 / 15 / sum ≥ 45`); re-enrolling enables full NCC and mosaic matching.
 
 ### Measured Results (ASUS VivoBook X515EA)
-- **Before destriping / tuning:** Raw `80×80` captures scored `0/0` against each other due to horizontal/vertical banding; `verify` succeeded ~1/5 times.
-- **After destriping + CLAHE + symmetric consensus:** Genuine presses scored `234`, `321`, `783`, and `69,850` with **100% verify success rate**, zero `"No enough keypoints found"` errors, and `0` across all 12 samples for wrong fingers.
+- **Before destriping / tuning:** Raw `80×80` captures scored `0/0` against each other due to horizontal/vertical banding; `verify` succeeded ~1/5 times, and noisy/skewed frames (`ridge=0.011`, `axis=0.890`, `std=6.85`, `401` false SIFT keypoints) polluted enrollment.
+- **After quality gate + destriping + DoG/CLAHE + RANSAC/NCC:**
+  - Direct verification on overlapping `80×80` presses locks **`76`** spatially distinct RANSAC inliers (`SIGFM = 3,887,594`, warped overlap `NCC = 0.919`, `4,676 px` overlap).
+  - Multi-sample mosaicking stitches **`58/67`** quality captures into a **`426×309 px`** composite map (`2,734` keypoints), locking single live `80×80` presses with **`63`** RANSAC inliers (`SIGFM = 1,810,811`, `NCC = 0.866`).
+  - `0` false positives across mirrored `80×80` adversarial probes and wrong-finger checks.
+
+> **About the visualizations below:** To inspect raw/destriped `80×80` frames, tune thresholds, and build composite panoramas without relying on primary enrolled templates, these images were produced using a separate standalone GTK3 visual testing application built on top of the patched `libfprint` capture API (`fp_device_capture_sync`) with OpenCV in continuous auto-enroll loop mode using a non-enrolled test sample. Its mosaic stitcher aligns overlapping tiles using symmetric `SIFT` RANSAC, `2×` upscaled `AKAZE` RANSAC, and rotated template `NCC` verification.
+
+![Direct sample verification with 76 RANSAC inlier match lines](assets/ransac_matching.png)
+
+![Verified 58-capture fingertip mosaic matched against a single 80x80 probe](assets/verified_mosaic.png)
 
 ---
 
