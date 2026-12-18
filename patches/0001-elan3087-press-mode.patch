@@ -551,13 +551,76 @@ index 2303f6a..4b34762 100644
    g_timer_stop (timer);
    fp_dbg ("sigfm extract completed in %f secs", g_timer_elapsed (timer, NULL));
 diff --git a/libfprint/fpi-print.c b/libfprint/fpi-print.c
-index 4368b82..c5e1fc0 100644
+index 4368b82..43a5c5a 100644
 --- a/libfprint/fpi-print.c
 +++ b/libfprint/fpi-print.c
-@@ -295,19 +295,37 @@ fpi_print_sigfm_match (FpPrint * template, FpPrint * print,
+@@ -295,19 +295,102 @@ fpi_print_sigfm_match (FpPrint * template, FpPrint * print,
        return FPI_MATCH_ERROR;
      }
    SigfmImgInfo * against = g_ptr_array_index (print->prints, 0);
++  if (sigfm_is_small (against))
++    {
++      int best_sig = 0, best_inl = 0, best_ov = 0;
++      double best_ncc = 0.0;
++      int second_sig = 0, second_inl = 0, second_ov = 0;
++      double second_ncc = 0.0;
++
++      for (int i = 0; i != template->prints->len; ++i)
++        {
++          SigfmImgInfo * pinfo = g_ptr_array_index (template->prints, i);
++          if (!sigfm_is_small (pinfo))
++            continue;
++
++          int sig = 0, inl = 0, ov = 0;
++          double ncc = 0.0;
++          if (sigfm_match_small (against, pinfo, &sig, &inl, &ncc, &ov) < 0)
++            {
++              *error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
++                                                 "error in sigfm_match_small");
++              return FPI_MATCH_ERROR;
++            }
++          fp_dbg ("sigfm small pair %d: sigfm=%d inl=%d ncc=%.3f ov=%d",
++                  i, sig, inl, ncc, ov);
++
++          if (sig >= 120 && inl >= 6 && ncc >= 0.42 && ov >= 1200)
++            return FPI_MATCH_SUCCESS;
++
++          if (inl > best_inl || (inl == best_inl && sig > best_sig))
++            {
++              second_sig = best_sig; second_inl = best_inl;
++              second_ncc = best_ncc; second_ov = best_ov;
++              best_sig = sig; best_inl = inl;
++              best_ncc = ncc; best_ov = ov;
++            }
++          else if (inl > second_inl || (inl == second_inl && sig > second_sig))
++            {
++              second_sig = sig; second_inl = inl;
++              second_ncc = ncc; second_ov = ov;
++            }
++        }
++
++      if (best_sig >= 60 && best_inl >= 5 && best_ncc >= 0.40 && best_ov >= 1200 &&
++          second_sig >= 30 && second_inl >= 4 && second_ncc >= 0.35 && second_ov >= 1000)
++        {
++          fp_dbg ("sigfm small consensus match: top1=(%d,%d,%.3f) top2=(%d,%d,%.3f)",
++                  best_sig, best_inl, best_ncc, second_sig, second_inl, second_ncc);
++          return FPI_MATCH_SUCCESS;
++        }
++
++      /* Fallback: match against verified stitched mosaic of enrolled frames. */
++      int stitched = 0, msig = 0, minl = 0, mov = 0;
++      double mncc = 0.0;
++      if (sigfm_match_mosaic (against, (SigfmImgInfo * const *) template->prints->pdata,
++                              (int) template->prints->len,
++                              &stitched, &msig, &minl, &mncc, &mov) == 0)
++        {
++          fp_dbg ("sigfm mosaic(%d): sigfm=%d inl=%d ncc=%.3f ov=%d",
++                  stitched, msig, minl, mncc, mov);
++          if (stitched >= 2 && msig >= 120 && minl >= 6 && mncc >= 0.42 && mov >= 1400)
++            return FPI_MATCH_SUCCESS;
++        }
++    }
++
 +  int best = 0;
 +  int second = 0;
    for (int i = 0; i != template->prints->len; ++i)
@@ -565,6 +628,8 @@ index 4368b82..c5e1fc0 100644
        SigfmImgInfo * pinfo = g_ptr_array_index (template->prints, i);
 -      int score = sigfm_match_score (pinfo, against);
 -      if (score < 0)
++      if (sigfm_is_small (against) && sigfm_is_small (pinfo))
++        continue;
 +      int s1 = sigfm_match_score (pinfo, against);
 +      int s2 = sigfm_match_score (against, pinfo);
 +      if (s1 < 0 || s2 < 0)
@@ -595,11 +660,269 @@ index 4368b82..c5e1fc0 100644
      }
    return FPI_MATCH_FAIL;
  }
+diff --git a/libfprint/sigfm/img-info.hpp b/libfprint/sigfm/img-info.hpp
+index bf270ec..267a94c 100644
+--- a/libfprint/sigfm/img-info.hpp
++++ b/libfprint/sigfm/img-info.hpp
+@@ -7,4 +7,5 @@
+ struct SigfmImgInfo {
+     std::vector<cv::KeyPoint> keypoints;
+     cv::Mat descriptors;
++    cv::Mat enhanced;
+ };
+\ No newline at end of file
 diff --git a/libfprint/sigfm/sigfm.cpp b/libfprint/sigfm/sigfm.cpp
-index 0781299..64939e1 100644
+index 0781299..eeb6543 100644
 --- a/libfprint/sigfm/sigfm.cpp
 +++ b/libfprint/sigfm/sigfm.cpp
-@@ -114,16 +114,103 @@ SigfmImgInfo* sigfm_deserialize_binary(const unsigned char* bytes, int len)
+@@ -45,6 +45,9 @@ struct serializer<SigfmImgInfo> : public std::true_type {
+     static void serialize(const SigfmImgInfo& info, stream& out)
+     {
+         out << info.keypoints << info.descriptors;
++        if (!info.enhanced.empty()) {
++            out << info.enhanced;
++        }
+     }
+ };
+ 
+@@ -54,6 +57,9 @@ struct deserializer<SigfmImgInfo> : public std::true_type {
+     {
+         SigfmImgInfo info;
+         in >> info.keypoints >> info.descriptors;
++        if (in.size() > 0) {
++            in >> info.enhanced;
++        }
+         return info;
+     }
+ };
+@@ -64,6 +70,12 @@ constexpr auto distance_match = 0.75;
+ constexpr auto length_match = 0.05;
+ constexpr auto angle_match = 0.05;
+ constexpr auto min_match = 5;
++
++constexpr auto small_distance_match = 0.77;
++constexpr auto small_length_match = 0.07;
++constexpr auto small_angle_match = 0.07;
++constexpr auto small_min_match = 4;
++
+ struct match {
+     cv::Point2i p1;
+     cv::Point2i p2;
+@@ -88,6 +100,213 @@ struct angle {
+     {
+     }
+ };
++
++struct SmallMatchPair {
++    cv::Point2f p1;
++    cv::Point2f p2;
++    SmallMatchPair(cv::Point2f a, cv::Point2f b) : p1{a}, p2{b} {}
++    bool operator<(const SmallMatchPair& o) const
++    {
++        if (std::abs(p1.y - o.p1.y) > 1e-3f) return p1.y < o.p1.y;
++        return p1.x < o.p1.x;
++    }
++};
++
++struct SmallAngle {
++    double cos_v;
++    double sin_v;
++};
++
++struct SmallPairVerification {
++    int sigfm_score = 0;
++    int distinct_inliers = 0;
++    double overlap_ncc = -1.0;
++    int overlap_px = 0;
++    double scale = 1.0;
++    double rotation_deg = 0.0;
++    cv::Mat M_a_to_b;
++};
++
++int score_subpixel_sigfm(const std::vector<SmallMatchPair>& matches)
++{
++    if (static_cast<int>(matches.size()) < small_min_match) return 0;
++    std::vector<SmallAngle> angles;
++    for (std::size_t j = 0; j < matches.size(); j++) {
++        for (std::size_t k = j + 1; k < matches.size(); k++) {
++            double dx1 = matches[j].p1.x - matches[k].p1.x;
++            double dy1 = matches[j].p1.y - matches[k].p1.y;
++            double dx2 = matches[j].p2.x - matches[k].p2.x;
++            double dy2 = matches[j].p2.y - matches[k].p2.y;
++            double l1 = std::hypot(dx1, dy1);
++            double l2 = std::hypot(dx2, dy2);
++            if (l1 < 3.0 || l2 < 3.0) continue;
++            if (1.0 - std::min(l1, l2) / std::max(l1, l2) <= small_length_match) {
++                double prod = l1 * l2;
++                double s = std::clamp((dx1 * dx2 + dy1 * dy2) / prod, -1.0, 1.0);
++                double c = std::clamp((dx1 * dy2 - dy1 * dx2) / prod, -1.0, 1.0);
++                angles.push_back(SmallAngle{std::acos(c), M_PI / 2.0 + std::asin(s)});
++            }
++        }
++    }
++    if (static_cast<int>(angles.size()) < small_min_match) return 0;
++
++    int count = 0;
++    for (std::size_t j = 0; j < angles.size(); j++) {
++        for (std::size_t k = j + 1; k < angles.size(); k++) {
++            if (1.0 - std::min(angles[j].sin_v, angles[k].sin_v) /
++                          std::max(angles[j].sin_v, angles[k].sin_v) <=
++                    small_angle_match &&
++                1.0 - std::min(angles[j].cos_v, angles[k].cos_v) /
++                          std::max(angles[j].cos_v, angles[k].cos_v) <=
++                    small_angle_match) {
++                count++;
++            }
++        }
++    }
++    return count;
++}
++
++double compute_aligned_overlap_ncc(const cv::Mat& src_enh, const cv::Mat& src_mask,
++                                   const cv::Mat& dst_enh, const cv::Mat& dst_mask,
++                                   const cv::Mat& M_src_to_dst, int* out_overlap_px)
++{
++    *out_overlap_px = 0;
++    if (M_src_to_dst.empty() || src_enh.empty() || dst_enh.empty()) return -1.0;
++
++    cv::Mat sm = src_mask.empty() ? cv::Mat(src_enh.size(), CV_8U, cv::Scalar(255)) : src_mask;
++    cv::Mat dm = dst_mask.empty() ? cv::Mat(dst_enh.size(), CV_8U, cv::Scalar(255)) : dst_mask;
++
++    cv::Mat warped_img, warped_mask;
++    cv::warpAffine(src_enh, warped_img, M_src_to_dst, dst_enh.size(),
++                   cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
++    cv::warpAffine(sm, warped_mask, M_src_to_dst, dst_enh.size(),
++                   cv::INTER_NEAREST, cv::BORDER_CONSTANT, cv::Scalar(0));
++
++    cv::Mat combined_mask, inner;
++    cv::bitwise_and(warped_mask, dm, combined_mask);
++    cv::erode(combined_mask, inner, cv::Mat::ones(5, 5, CV_8U));
++
++    std::vector<float> a, b;
++    a.reserve(dst_enh.rows * dst_enh.cols);
++    b.reserve(dst_enh.rows * dst_enh.cols);
++    for (int r = 2; r < dst_enh.rows - 2; r++) {
++        const unsigned char* mp = inner.ptr<unsigned char>(r);
++        const unsigned char* wp = warped_img.ptr<unsigned char>(r);
++        const unsigned char* dp = dst_enh.ptr<unsigned char>(r);
++        for (int c = 2; c < dst_enh.cols - 2; c++) {
++            if (mp[c]) {
++                a.push_back(static_cast<float>(wp[c]));
++                b.push_back(static_cast<float>(dp[c]));
++            }
++        }
++    }
++    *out_overlap_px = static_cast<int>(a.size());
++    if (a.size() < 900) return -1.0;
++
++    double ma = 0.0, mb = 0.0;
++    for (std::size_t i = 0; i < a.size(); i++) {
++        ma += a[i];
++        mb += b[i];
++    }
++    ma /= static_cast<double>(a.size());
++    mb /= static_cast<double>(a.size());
++    double num = 0.0, da = 0.0, db = 0.0;
++    for (std::size_t i = 0; i < a.size(); i++) {
++        double xa = a[i] - ma;
++        double xb = b[i] - mb;
++        num += xa * xb;
++        da += xa * xa;
++        db += xb * xb;
++    }
++    double denom = std::sqrt(da * db);
++    return denom > 1e-6 ? (num / denom) : 0.0;
++}
++
++SmallPairVerification verify_small_one_dir(const SigfmImgInfo& a, const cv::Mat& a_mask,
++                                           const SigfmImgInfo& b, const cv::Mat& b_mask)
++{
++    SmallPairVerification out;
++    if (a.descriptors.empty() || b.descriptors.empty() ||
++        a.descriptors.rows < 2 || b.descriptors.rows < 2) {
++        return out;
++    }
++    std::vector<std::vector<cv::DMatch>> knn;
++    cv::BFMatcher::create()->knnMatch(a.descriptors, b.descriptors, knn, 2);
++
++    std::set<SmallMatchPair> uniq;
++    for (const auto& m : knn) {
++        if (m.size() >= 2 && m[0].distance < small_distance_match * m[1].distance) {
++            uniq.emplace(a.keypoints.at(m[0].queryIdx).pt,
++                         b.keypoints.at(m[0].trainIdx).pt);
++        }
++    }
++    std::vector<SmallMatchPair> matches(uniq.begin(), uniq.end());
++    out.sigfm_score = score_subpixel_sigfm(matches);
++    if (matches.size() < 4) return out;
++
++    std::vector<cv::Point2f> p1, p2;
++    p1.reserve(matches.size());
++    p2.reserve(matches.size());
++    for (const auto& mp : matches) {
++        p1.push_back(mp.p1);
++        p2.push_back(mp.p2);
++    }
++
++    std::vector<unsigned char> inl;
++    cv::Mat M = cv::estimateAffinePartial2D(p1, p2, inl, cv::RANSAC, 2.2, 2000, 0.995);
++    if (M.empty()) return out;
++
++    double sc = std::hypot(M.at<double>(0, 0), M.at<double>(1, 0));
++    double rot = std::abs(std::atan2(M.at<double>(1, 0), M.at<double>(0, 0))) * 180.0 / M_PI;
++    if (sc < 0.88 || sc > 1.12 || rot > 35.0) return out;
++
++    out.scale = sc;
++    out.rotation_deg = rot;
++    out.M_a_to_b = M;
++
++    std::vector<cv::Point2f> kept;
++    for (std::size_t i = 0; i < inl.size(); i++) {
++        if (!inl[i]) continue;
++        bool too_close = false;
++        for (const auto& u : kept) {
++            if (cv::norm(p1[i] - u) < 3.0) {
++                too_close = true;
++                break;
++            }
++        }
++        if (!too_close) {
++            kept.push_back(p1[i]);
++            out.distinct_inliers++;
++        }
++    }
++    if (out.distinct_inliers >= 4 && !a.enhanced.empty() && !b.enhanced.empty()) {
++        out.overlap_ncc = compute_aligned_overlap_ncc(a.enhanced, a_mask,
++                                                      b.enhanced, b_mask,
++                                                      M, &out.overlap_px);
++    }
++    return out;
++}
++
++SmallPairVerification verify_small_symmetric(const SigfmImgInfo& a, const cv::Mat& a_mask,
++                                             const SigfmImgInfo& b, const cv::Mat& b_mask)
++{
++    SmallPairVerification fwd = verify_small_one_dir(a, a_mask, b, b_mask);
++    SmallPairVerification rev = verify_small_one_dir(b, b_mask, a, a_mask);
++    auto rank = [](const SmallPairVerification& v) {
++        int valid_ncc = (v.overlap_ncc > 0.0 && v.overlap_px >= 900)
++                            ? static_cast<int>(v.overlap_ncc * 100.0)
++                            : 0;
++        return v.distinct_inliers * 1000 + valid_ncc * 5 + std::min(v.sigfm_score, 999);
++    };
++    if (rank(rev) > rank(fwd)) {
++        SmallPairVerification out = rev;
++        if (!rev.M_a_to_b.empty()) {
++            cv::invertAffineTransform(rev.M_a_to_b, out.M_a_to_b);
++        }
++        return out;
++    }
++    return fwd;
++}
+ } // namespace
+ 
+ SigfmImgInfo* sigfm_copy_info(SigfmImgInfo* info) { return new SigfmImgInfo{*info}; }
+@@ -114,18 +333,107 @@ SigfmImgInfo* sigfm_deserialize_binary(const unsigned char* bytes, int len)
      }
  }
  
@@ -696,19 +1019,218 @@ index 0781299..64939e1 100644
  
      cv::Mat descs;
 -    cv::SIFT::create()->detectAndCompute(img, roi, pts, descs);
++    cv::Mat enhanced_small;
 +    if (width <= 120 && height <= 120) {
 +        cv::SIFT::create(0, 3, 0.025, 20.0, 1.4)->detectAndCompute(img, roi, pts, descs);
++        enhanced_small = img.clone();
 +    } else {
 +        cv::SIFT::create()->detectAndCompute(img, roi, pts, descs);
 +    }
  
-     auto* info = new SigfmImgInfo{pts, descs};
+-    auto* info = new SigfmImgInfo{pts, descs};
++    auto* info = new SigfmImgInfo{pts, descs, enhanced_small};
      return info;
+ }
+ 
+@@ -214,3 +522,193 @@ int sigfm_match_score(SigfmImgInfo* frame, SigfmImgInfo* enrolled)
+ }
+ 
+ void sigfm_free_info(SigfmImgInfo* info) { delete info; }
++
++int sigfm_is_small(SigfmImgInfo* info)
++{
++    return (info && !info->enhanced.empty()) ? 1 : 0;
++}
++
++int sigfm_match_small(SigfmImgInfo* frame, SigfmImgInfo* enrolled,
++                      int* out_sigfm, int* out_inliers,
++                      double* out_ncc, int* out_overlap_px)
++{
++    if (!frame || !enrolled) return -1;
++    try {
++        SmallPairVerification pv = verify_small_symmetric(*frame, cv::Mat{},
++                                                          *enrolled, cv::Mat{});
++        if (out_sigfm) *out_sigfm = pv.sigfm_score;
++        if (out_inliers) *out_inliers = pv.distinct_inliers;
++        if (out_ncc) *out_ncc = std::max(0.0, pv.overlap_ncc);
++        if (out_overlap_px) *out_overlap_px = pv.overlap_px;
++        return 0;
++    }
++    catch (...) {
++        return -1;
++    }
++}
++
++int sigfm_match_mosaic(SigfmImgInfo* frame, SigfmImgInfo* const* enrolled_list,
++                       int enrolled_count, int* out_stitched,
++                       int* out_sigfm, int* out_inliers,
++                       double* out_ncc, int* out_overlap_px)
++{
++    if (out_stitched) *out_stitched = 0;
++    if (out_sigfm) *out_sigfm = 0;
++    if (out_inliers) *out_inliers = 0;
++    if (out_ncc) *out_ncc = 0.0;
++    if (out_overlap_px) *out_overlap_px = 0;
++    if (!frame || frame->enhanced.empty() || !enrolled_list || enrolled_count < 2) {
++        return 0;
++    }
++
++    try {
++        std::vector<int> q_indices;
++        for (int i = 0; i < enrolled_count; i++) {
++            if (enrolled_list[i] && !enrolled_list[i]->enhanced.empty() &&
++                enrolled_list[i]->keypoints.size() >= 25) {
++                q_indices.push_back(i);
++            }
++        }
++        if (q_indices.size() < 2) {
++            return 0;
++        }
++
++        int anchor_idx = q_indices[0];
++        int best_deg = -1;
++        int best_link_score = -1;
++        for (int idx_a : q_indices) {
++            int deg = 0;
++            int link_score = 0;
++            for (int idx_b : q_indices) {
++                if (idx_a == idx_b) continue;
++                SmallPairVerification pv = verify_small_symmetric(
++                    *enrolled_list[idx_b], cv::Mat{}, *enrolled_list[idx_a], cv::Mat{});
++                if (pv.sigfm_score >= 100 && pv.distinct_inliers >= 6 &&
++                    pv.scale >= 0.92 && pv.scale <= 1.08 && pv.rotation_deg <= 28.0 &&
++                    pv.overlap_ncc >= 0.45 && pv.overlap_px >= 1400) {
++                    deg++;
++                    link_score += pv.distinct_inliers * 100 + std::min(pv.sigfm_score, 999);
++                }
++            }
++            if (deg > best_deg ||
++                (deg == best_deg && link_score > best_link_score) ||
++                (deg == best_deg && link_score == best_link_score &&
++                 enrolled_list[idx_a]->keypoints.size() >
++                     enrolled_list[anchor_idx]->keypoints.size())) {
++                anchor_idx = idx_a;
++                best_deg = deg;
++                best_link_score = link_score;
++            }
++        }
++        if (best_deg < 1) {
++            return 0;
++        }
++
++        const int cw = 200, ch = 200;
++        cv::Mat sum_img(ch, cw, CV_32F, cv::Scalar(0));
++        cv::Mat sum_wt(ch, cw, CV_32F, cv::Scalar(0));
++
++        auto splat_tile = [&](const cv::Mat& enh, const cv::Mat& M) {
++            cv::Mat tile_f;
++            enh.convertTo(tile_f, CV_32F);
++            cv::Mat bzero(enh.size(), CV_8U, cv::Scalar(255));
++            bzero.row(0) = 0; bzero.row(enh.rows - 1) = 0;
++            bzero.col(0) = 0; bzero.col(enh.cols - 1) = 0;
++            cv::Mat w_tile;
++            cv::distanceTransform(bzero, w_tile, cv::DIST_L2, 3);
++            w_tile = cv::max(cv::min(w_tile / 8.0f, 1.0f), 0.05f);
++
++            cv::Mat warped_img, warped_wt;
++            cv::warpAffine(tile_f, warped_img, M, cv::Size(cw, ch),
++                           cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
++            cv::warpAffine(w_tile, warped_wt, M, cv::Size(cw, ch),
++                           cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0));
++            sum_img += warped_img.mul(warped_wt);
++            sum_wt += warped_wt;
++        };
++
++        const cv::Mat& a_enh = enrolled_list[anchor_idx]->enhanced;
++        cv::Mat M_anchor = (cv::Mat_<double>(2, 3) << 1.0, 0.0, (cw - a_enh.cols) / 2.0,
++                                                    0.0, 1.0, (ch - a_enh.rows) / 2.0);
++        splat_tile(a_enh, M_anchor);
++
++        std::vector<bool> used(enrolled_count, false);
++        used[anchor_idx] = true;
++        int stitched = 1;
++
++        auto render_current = [&]() -> std::pair<cv::Mat, cv::Mat> {
++            cv::Mat canvas(ch, cw, CV_8U, cv::Scalar(0));
++            cv::Mat mask(ch, cw, CV_8U, cv::Scalar(0));
++            for (int r = 0; r < ch; r++) {
++                const float* ip = sum_img.ptr<float>(r);
++                const float* wp = sum_wt.ptr<float>(r);
++                unsigned char* cp = canvas.ptr<unsigned char>(r);
++                unsigned char* mp = mask.ptr<unsigned char>(r);
++                for (int c = 0; c < cw; c++) {
++                    if (wp[c] > 0.02f) {
++                        cp[c] = cv::saturate_cast<unsigned char>(ip[c] / wp[c]);
++                        mp[c] = 255;
++                    }
++                }
++            }
++            return {canvas, mask};
++        };
++
++        auto sift = cv::SIFT::create(0, 3, 0.025, 20.0, 1.4);
++        for (int pass = 0; pass < 4; pass++) {
++            auto [cur_canvas, cur_mask] = render_current();
++            cv::Mat roi;
++            cv::erode(cur_mask, roi, cv::Mat::ones(5, 5, CV_8U));
++            SigfmImgInfo mosaic_info;
++            mosaic_info.enhanced = cur_canvas;
++            sift->detectAndCompute(cur_canvas, roi, mosaic_info.keypoints, mosaic_info.descriptors);
++
++            bool added = false;
++            for (int idx : q_indices) {
++                if (used[idx]) continue;
++                SmallPairVerification pv = verify_small_symmetric(
++                    *enrolled_list[idx], cv::Mat{}, mosaic_info, cur_mask);
++                if (pv.sigfm_score >= 100 && pv.distinct_inliers >= 6 &&
++                    pv.scale >= 0.92 && pv.scale <= 1.08 && pv.rotation_deg <= 28.0 &&
++                    pv.overlap_ncc >= 0.45 && pv.overlap_px >= 1400 &&
++                    !pv.M_a_to_b.empty()) {
++                    splat_tile(enrolled_list[idx]->enhanced, pv.M_a_to_b);
++                    used[idx] = true;
++                    stitched++;
++                    added = true;
++                }
++            }
++            if (!added) break;
++        }
++
++        if (out_stitched) *out_stitched = stitched;
++        if (stitched < 2) return 0;
++
++        auto [final_canvas, final_mask] = render_current();
++        std::vector<cv::Point> pts;
++        cv::findNonZero(final_mask, pts);
++        if (pts.empty()) return 0;
++        cv::Rect box = cv::boundingRect(pts);
++        int x0 = std::max(0, box.x - 6), y0 = std::max(0, box.y - 6);
++        int x1 = std::min(cw, box.x + box.width + 6), y1 = std::min(ch, box.y + box.height + 6);
++        cv::Mat cropped_img = final_canvas(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
++        cv::Mat cropped_mask = final_mask(cv::Rect(x0, y0, x1 - x0, y1 - y0)).clone();
++        cv::Mat roi;
++        cv::erode(cropped_mask, roi, cv::Mat::ones(5, 5, CV_8U));
++
++        SigfmImgInfo final_info;
++        final_info.enhanced = cropped_img;
++        sift->detectAndCompute(cropped_img, roi, final_info.keypoints, final_info.descriptors);
++
++        SmallPairVerification mpv = verify_small_symmetric(
++            *frame, cv::Mat{}, final_info, cropped_mask);
++        if (out_sigfm) *out_sigfm = mpv.sigfm_score;
++        if (out_inliers) *out_inliers = mpv.distinct_inliers;
++        if (out_ncc) *out_ncc = std::max(0.0, mpv.overlap_ncc);
++        if (out_overlap_px) *out_overlap_px = mpv.overlap_px;
++        return 0;
++    }
++    catch (...) {
++        return -1;
++    }
++}
 diff --git a/libfprint/sigfm/sigfm.hpp b/libfprint/sigfm/sigfm.hpp
-index 671a2b6..4253755 100644
+index 671a2b6..003b1fd 100644
 --- a/libfprint/sigfm/sigfm.hpp
 +++ b/libfprint/sigfm/sigfm.hpp
-@@ -85,6 +85,14 @@ SigfmImgInfo* sigfm_deserialize_binary(const unsigned char* bytes, int len);
+@@ -85,6 +85,40 @@ SigfmImgInfo* sigfm_deserialize_binary(const unsigned char* bytes, int len);
  
  int sigfm_keypoints_count(SigfmImgInfo* info);
  
@@ -719,6 +1241,32 @@ index 671a2b6..4253755 100644
 + * @return int 1 if acceptable, 0 if skewed/noisy/partial
 + */
 +int sigfm_check_quality(const SigfmPix* pix, int width, int height);
++
++/**
++ * @brief Return 1 if extracted info carries small-sensor enhanced image data.
++ */
++int sigfm_is_small(SigfmImgInfo* info);
++
++/**
++ * @brief Symmetric sub-pixel SIGFM + similarity RANSAC + aligned overlap NCC
++ * check for small-area sensors.
++ *
++ * @return int 0 on success (fields populated), -1 on error
++ */
++int sigfm_match_small(SigfmImgInfo* frame, SigfmImgInfo* enrolled,
++                      int* out_sigfm, int* out_inliers,
++                      double* out_ncc, int* out_overlap_px);
++
++/**
++ * @brief Stitch quality-verified enrolled frames into a composite mosaic and
++ * match @frame against it using strict RANSAC + NCC thresholds.
++ *
++ * @return int 0 on success, -1 on error
++ */
++int sigfm_match_mosaic(SigfmImgInfo* frame, SigfmImgInfo* const* enrolled_list,
++                       int enrolled_count, int* out_stitched,
++                       int* out_sigfm, int* out_inliers,
++                       double* out_ncc, int* out_overlap_px);
 +
  /**
   * @brief Copy an SigfmImgInfo

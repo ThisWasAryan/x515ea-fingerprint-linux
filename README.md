@@ -29,14 +29,15 @@ Patch: [patches/0001-elan3087-press-mode.patch](patches/0001-elan3087-press-mode
    - Enables `ELANSPI_PRESS_MODE` for `ELAN7001` + `04F3:3087` and captures full `80×80` frames (`16` enrollment stages).
    - Waits `100 ms` settle after finger-down, captures two frames, and re-checks `elanspi_guess_image() == ELANSPI_GUESS_FINGERPRINT` before reporting finger-on and submitting (preventing half-lifted/empty captures from polluting the template).
    - Dispatches cleanly on `self->sensor_id == 0xe` (`elanspi_capture_hv_handler` vs `elanspi_capture_old_handler`).
-2. **Signed raw-space destriping (`elanspi_process_full_frame`):**
+3. **Signed raw-space destriping (`elanspi_process_full_frame`):**
    - Computes signed `raw - bg` differences (no premature `0`-clamping), subtracts row means and column means in signed space to strip SPI banding, and stretches the `2nd–98th` percentiles to `0–255` without heavy `7×7` blurring.
-3. **Capture quality gate + ridge enhancement + tuned SIGFM (`sigfm.cpp` / `fp-image.c`):**
+4. **Capture quality gate + ridge enhancement + tuned SIGFM (`sigfm.cpp` / `fp-image.c`):**
    - Rejects skewed, partial-contact, or banding-noise captures using 2D DFT ridge-band energy (`≥ 20%`), horizontal/vertical axis noise ratio (`≤ 68%`), and 4-quadrant destriped contrast (`≥ 24.0`), returning `retry-scan` instead of polluting enrollment templates.
    - For small sensors (`≤ 120×120`), applies a light `3×3` (`σ = 0.85`) denoise, Gaussian high-pass filtering (`σ = 5.0`), `CLAHE` (`clipLimit = 2.0`, `8×8` grid), and SIFT ridge tuning (`contrastThreshold = 0.025`, `edgeThreshold = 20.0`, `σ = 1.4`).
-4. **Symmetric SIGFM + two-sample consensus (`fpi-print.c`):**
-   - Evaluates `MAX(sigfm_match_score(p, a), sigfm_match_score(a, p))`.
-   - Matches immediately at `score ≥ 80`, or via two-sample consensus (`best ≥ 25`, `second ≥ 15`, `best + second ≥ 45`).
+5. **Sub-pixel SIGFM + similarity RANSAC + aligned overlap NCC + mosaic fallback (`sigfm.cpp` / `fpi-print.c`):**
+   - Evaluates symmetric **sub-pixel `Point2f` SIGFM** (`ratio = 0.77`, `length/angle tol = 0.07`, `min_match = 4`), orientation-preserving similarity **RANSAC** (`cv::estimateAffinePartial2D`, `scale ∈ [0.88, 1.12]`, `|rotation| ≤ 35°`, spatially distinct inliers `≥ 3 px` apart), and warped **aligned-overlap NCC**.
+   - Accepts immediately on a strong single-sample lock (`SIGFM ≥ 120`, `inliers ≥ 6`, `NCC ≥ 0.42`, `overlap ≥ 1200 px`), via two-sample consensus (`top1: 60 / 5 / 0.40 / 1200` + `top2: 30 / 4 / 0.35 / 1000`), or against an automatically stitched **verified mosaic** of overlapping enrolled frames (`120 / 6 / 0.42 / 1400`).
+   - Legacy stored prints without embedded enhanced frames remain supported via symmetric `sigfm_match_score()` fallback (`score ≥ 80` or `25 / 15 / sum ≥ 45`); re-enrolling enables full NCC and mosaic matching.
 
 ### Measured Results (ASUS VivoBook X515EA)
 - **Before destriping / tuning:** Raw `80×80` captures scored `0/0` against each other due to horizontal/vertical banding; `verify` succeeded ~1/5 times.
