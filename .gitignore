@@ -1,0 +1,7 @@
+build/
+*.o
+*.so
+*.so.*
+*.pgm
+*.png
+.DS_Store

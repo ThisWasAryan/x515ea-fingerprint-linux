@@ -1,0 +1,8 @@
+This project distributes a patch against libfprint (goodix-fp-linux-dev/libfprint,
+LGPL-2.1-or-later) and build/installation scripts.
+
+Acknowledgments:
+- libfprint contributors and mincrmatt12 (original ELAN SPI driver reverse engineering)
+- goodix-fp-linux-dev/libfprint contributors (SIGFM SIFT-based fingerprint matcher)
+- ronnaldrangel/asus-vivobook-x1605za-fingerprint-linux (eFSA80SC press-mode state machine reference)
+- pesoiq/asus-expertbook-elan322d-fingerprint-linux (two-sample SIGFM consensus design reference)

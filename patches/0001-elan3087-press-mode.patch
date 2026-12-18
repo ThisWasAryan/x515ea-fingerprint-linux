@@ -1,0 +1,725 @@
+diff --git a/libfprint/drivers/elanspi.c b/libfprint/drivers/elanspi.c
+index 9338013..c168fc5 100644
+--- a/libfprint/drivers/elanspi.c
++++ b/libfprint/drivers/elanspi.c
+@@ -30,6 +30,8 @@
+ #include <sys/stat.h>
+ #include <linux/types.h>
+ #include <errno.h>
++#include <math.h>
++#include <stdio.h>
+ 
+ struct _FpiDeviceElanSpi
+ {
+@@ -80,8 +82,10 @@ struct _FpiDeviceElanSpi
+ 
+   /* wait ctx */
+   gint     finger_wait_debounce;
++  guint    wait_up_retries;
+ 
+   gboolean deactivating, capturing;
++  gboolean press_mode;
+ 
+   /* active SPI status info */
+   int spi_fd;
+@@ -234,6 +238,18 @@ enum elanspi_fp_capture_state {
+   ELANSPI_FPCAPT_NSTATES
+ };
+ 
++enum elanspi_press_state {
++  ELANSPI_PRESS_WAIT_DOWN_CAPTURE,
++  ELANSPI_PRESS_WAIT_DOWN_PROCESS,
++  ELANSPI_PRESS_SETTLE,
++  ELANSPI_PRESS_CAPTURE_FIRST,
++  ELANSPI_PRESS_CAPTURE_SECOND,
++  ELANSPI_PRESS_PROCESS,
++  ELANSPI_PRESS_WAIT_UP_CAPTURE,
++  ELANSPI_PRESS_WAIT_UP_PROCESS,
++  ELANSPI_PRESS_NSTATES
++};
++
+ /* helpers */
+ 
+ static FpiSpiTransfer *
+@@ -408,6 +424,14 @@ elanspi_determine_sensor (FpiDeviceElanSpi *self, GError **err)
+       self->frame_width = self->sensor_width;
+       self->frame_height = self->sensor_height > ELANSPI_MAX_FRAME_HEIGHT ? ELANSPI_MAX_FRAME_HEIGHT : self->sensor_height;
+     }
++
++  self->press_mode =
++    (fpi_device_get_driver_data (FP_DEVICE (self)) & ELANSPI_PRESS_MODE) != 0;
++  if (self->press_mode)
++    {
++      self->frame_width = self->sensor_width;
++      self->frame_height = self->sensor_height;
++    }
+ }
+ 
+ static void
+@@ -699,6 +723,37 @@ elanspi_capture_hv_image_handler (FpiSpiTransfer *transfer, FpDevice *dev, gpoin
+       return;
+     }
+ 
++  gsize row_bytes = (gsize) self->sensor_width * 2;
++  gsize row_stride = row_bytes + 2;
++  gsize expected_len = (gsize) self->sensor_height * row_stride;
++  gboolean fixed_stride = (transfer->length_rd >= expected_len);
++
++  if (fixed_stride)
++    {
++      for (int row = 0; row < self->sensor_height; row += 1)
++        {
++          const guint8 *src = transfer->buffer_rd + (gsize) row * row_stride;
++          if (src[row_bytes] != 0xff || src[row_bytes + 1] != 0xff)
++            {
++              fixed_stride = FALSE;
++              break;
++            }
++        }
++    }
++
++  if (fixed_stride)
++    {
++      for (int row = 0; row < self->sensor_height; row += 1)
++        {
++          const guint8 *src = transfer->buffer_rd + (gsize) row * row_stride;
++          for (int col = 0; col < self->sensor_width; col += 1)
++            self->last_image[row * self->sensor_width + col] =
++              ((guint16) src[col * 2] << 8) | (guint16) src[col * 2 + 1];
++        }
++      fpi_ssm_mark_completed (transfer->ssm);
++      return;
++    }
++
+   int i, outptr;
+   guint16 value = 0;
+ 
+@@ -737,6 +792,8 @@ static void
+ elanspi_capture_hv_handler (FpiSsm *ssm, FpDevice *dev)
+ {
+   FpiDeviceElanSpi *self = FPI_DEVICE_ELANSPI (dev);
++  GCancellable *cancellable =
++    self->press_mode ? NULL : fpi_device_get_cancellable (dev);
+   FpiSpiTransfer *xfer = NULL;
+ 
+   switch (fpi_ssm_get_cur_state (ssm))
+@@ -749,13 +806,13 @@ elanspi_capture_hv_handler (FpiSsm *ssm, FpDevice *dev)
+       xfer->ssm = ssm;
+       /* these are specifically cancellable because they don't leave the device at some aribtrary line offset, since
+        * these devices only send entire images */
+-      fpi_spi_transfer_submit (xfer, fpi_device_get_cancellable (dev), fpi_ssm_spi_transfer_cb, NULL);
++      fpi_spi_transfer_submit (xfer, cancellable, fpi_ssm_spi_transfer_cb, NULL);
+       return;
+ 
+     case ELANSPI_CAPTHV_CHECK_READY:
+       xfer = elanspi_read_status (self, &self->sensor_status);
+       xfer->ssm = ssm;
+-      fpi_spi_transfer_submit (xfer, fpi_device_get_cancellable (dev), fpi_ssm_spi_transfer_cb, NULL);
++      fpi_spi_transfer_submit (xfer, cancellable, fpi_ssm_spi_transfer_cb, NULL);
+       return;
+ 
+     case ELANSPI_CAPTHV_RECV_IMAGE:
+@@ -780,7 +837,7 @@ elanspi_capture_hv_handler (FpiSsm *ssm, FpDevice *dev)
+       fpi_spi_transfer_write (xfer, 2);
+       xfer->buffer_wr[0] = 0x10;                   /* receieve line */
+       fpi_spi_transfer_read (xfer, self->sensor_height * (self->sensor_width * 2 + 48));
+-      fpi_spi_transfer_submit (xfer, fpi_device_get_cancellable (dev), elanspi_capture_hv_image_handler, NULL);
++      fpi_spi_transfer_submit (xfer, cancellable, elanspi_capture_hv_image_handler, NULL);
+       return;
+     }
+ }
+@@ -1323,17 +1380,200 @@ elanspi_process_frame (FpiDeviceElanSpi *self, const guint16 *data_in, guint8 *d
+     }
+ }
+ 
++static int
++cmp_i32 (const void *a, const void *b)
++{
++  gint32 va = *(const gint32 *) a;
++  gint32 vb = *(const gint32 *) b;
++
++  return (va > vb) - (va < vb);
++}
++
++/* Process the complete sensor image. Signed background subtraction +
++ * row/column destriping removes ELAN SPI banding before contrast stretching. */
++static void
++elanspi_process_full_frame (FpiDeviceElanSpi *self,
++                            const guint16 *data_in,
++                            guint8 *data_out)
++{
++  int rotation = fpi_device_get_driver_data (FP_DEVICE (self)) & 3;
++  guint out_width = self->sensor_width;
++  guint out_height = self->sensor_height;
++  size_t frame_size;
++  g_autofree gint32 *diff = NULL;
++  g_autofree gint32 *sorted = NULL;
++  double global_sum = 0.0;
++  double global_mean;
++  gint32 lvl0, lvl1, lvl2, lvl3;
++
++  if (rotation == ELANSPI_90LEFT_ROTATE ||
++      rotation == ELANSPI_90RIGHT_ROTATE)
++    {
++      out_width = self->sensor_height;
++      out_height = self->sensor_width;
++    }
++
++  frame_size = (size_t) out_width * out_height;
++  diff = g_malloc (frame_size * sizeof (gint32));
++  sorted = g_malloc (frame_size * sizeof (gint32));
++
++  for (guint i = 0, offset = 0; i < out_height; i += 1)
++    for (guint j = 0; j < out_width; j += 1)
++      {
++        gint32 raw_px = (gint32) elanspi_lookup_pixel_with_rotation (self, data_in, i, j);
++        gint32 bg_px = (gint32) elanspi_lookup_pixel_with_rotation (self, self->bg_image, i, j);
++        gint32 d = raw_px - bg_px;
++        diff[offset++] = d;
++        global_sum += (double) d;
++      }
++
++  global_mean = global_sum / (double) frame_size;
++
++  /* Remove row-wise and column-wise baseline banding before quantization. */
++  for (guint y = 0; y < out_height; y += 1)
++    {
++      double rsum = 0.0;
++      for (guint x = 0; x < out_width; x += 1)
++        rsum += (double) diff[y * out_width + x];
++      gint32 adj = (gint32) llround (rsum / (double) out_width - global_mean);
++      for (guint x = 0; x < out_width; x += 1)
++        diff[y * out_width + x] -= adj;
++    }
++
++  for (guint x = 0; x < out_width; x += 1)
++    {
++      double csum = 0.0;
++      for (guint y = 0; y < out_height; y += 1)
++        csum += (double) diff[y * out_width + x];
++      gint32 adj = (gint32) llround (csum / (double) out_height - global_mean);
++      for (guint y = 0; y < out_height; y += 1)
++        diff[y * out_width + x] -= adj;
++    }
++
++  memcpy (sorted, diff, frame_size * sizeof (gint32));
++  qsort (sorted, frame_size, sizeof (gint32), cmp_i32);
++  lvl0 = sorted[frame_size * 2 / 100];
++  lvl1 = sorted[frame_size * 30 / 100];
++  lvl2 = sorted[frame_size * 65 / 100];
++  lvl3 = sorted[frame_size * 98 / 100];
++
++  lvl1 = MAX (lvl1, lvl0 + 1);
++  lvl2 = MAX (lvl2, lvl1 + 1);
++  lvl3 = MAX (lvl3, lvl2 + 1);
++
++  for (size_t k = 0; k < frame_size; k += 1)
++    {
++      gint32 px = diff[k];
++      gint32 val;
++
++      if (px <= lvl0)
++        val = 0;
++      else if (px >= lvl3)
++        val = 255;
++      else if (px < lvl1)
++        val = (px - lvl0) * 99 / (lvl1 - lvl0);
++      else if (px < lvl2)
++        val = 99 + ((px - lvl1) * 56 / (lvl2 - lvl1));
++      else
++        val = 155 + ((px - lvl2) * 100 / (lvl3 - lvl2));
++
++      *data_out++ = (guint8) CLAMP (val, 0, 255);
++    }
++}
++
+ static unsigned char
+ elanspi_fp_assembling_get_pixel (struct fpi_frame_asmbl_ctx *ctx, struct fpi_frame *frame, unsigned int x, unsigned int y)
+ {
+   return frame->data[y * ctx->frame_width + x];
+ }
+ 
++/* Separable gaussian smoothing pass (sigma ~1.2, radius 3). Suppresses
++ * sensor-noise speckle that otherwise produces spurious, non-repeatable
++ * image features on the eFSA80SC. */
++static void
++elanspi_smooth_image (FpImage *img)
++{
++  /* gaussian kernel, sigma=1.2 */
++  static const guint kern[7] = { 34, 111, 218, 298, 218, 111, 34 };
++  guint w = img->width, h = img->height;
++  g_autofree guint8 *tmp = g_malloc (w * h);
++  guint8 *data = (guint8 *) img->data;
++
++  for (guint y = 0; y < h; y++)
++    for (guint x = 0; x < w; x++)
++      {
++        guint acc = 0, wsum = 0;
++        for (gint k = -3; k <= 3; k++)
++          {
++            gint xx = (gint) x + k;
++            if (xx < 0 || xx >= (gint) w)
++              continue;
++            acc += kern[k + 3] * data[y * w + xx];
++            wsum += kern[k + 3];
++          }
++        tmp[y * w + x] = acc / wsum;
++      }
++  for (guint y = 0; y < h; y++)
++    for (guint x = 0; x < w; x++)
++      {
++        guint acc = 0, wsum = 0;
++        for (gint k = -3; k <= 3; k++)
++          {
++            gint yy = (gint) y + k;
++            if (yy < 0 || yy >= (gint) h)
++              continue;
++            acc += kern[k + 3] * tmp[yy * w + x];
++            wsum += kern[k + 3];
++          }
++        data[y * w + x] = acc / wsum;
++      }
++}
++
++static void
++elanspi_dump_image (FpImage *img)
++{
++  g_autofree gchar *path = NULL;
++
++  g_mkdir_with_parents ("/var/lib/fprint/debug", 0755);
++  path = g_strdup_printf ("/var/lib/fprint/debug/elan3087-%" G_GINT64_FORMAT ".pgm",
++                          g_get_real_time ());
++  FILE *fp = fopen (path, "wb");
++  if (!fp)
++    return;
++  fprintf (fp, "P5\n%d %d\n255\n", img->width, img->height);
++  fwrite (img->data, 1, (gsize) img->width * img->height, fp);
++  fclose (fp);
++}
++
++static void
++elanspi_press_submit_image (FpiDeviceElanSpi *self)
++{
++  int rotation = fpi_device_get_driver_data (FP_DEVICE (self)) & 3;
++  guint width = self->sensor_width;
++  guint height = self->sensor_height;
++  g_autoptr(FpImage) img = NULL;
++
++  if (rotation == ELANSPI_90LEFT_ROTATE ||
++      rotation == ELANSPI_90RIGHT_ROTATE)
++    {
++      width = self->sensor_height;
++      height = self->sensor_width;
++    }
++
++  img = fp_image_new (width, height);
++  elanspi_process_full_frame (self, self->last_image, img->data);
++  if (g_getenv ("ELANSPI_DEBUG_DUMP"))
++    elanspi_dump_image (img);
++  img->flags |= FPI_IMAGE_COLORS_INVERTED;
++
++  fpi_image_device_image_captured (FP_IMAGE_DEVICE (self),
++                                   g_steal_pointer (&img));
++}
++
+ static void
+ elanspi_fp_frame_stitch_and_submit (FpiDeviceElanSpi *self)
+ {
+   g_autoptr(FpImage) img = NULL;
+-  g_autoptr(FpImage) scaled = NULL;
+   struct fpi_frame_asmbl_ctx assembling_ctx = {
+     .image_width = (self->frame_width * 3) / 2,
+ 
+@@ -1348,12 +1588,19 @@ elanspi_fp_frame_stitch_and_submit (FpiDeviceElanSpi *self)
+ 
+   fpi_do_movement_estimation (&assembling_ctx, frame_start);
+   img = fpi_assemble_frames (&assembling_ctx, frame_start);
+-  scaled = fpi_image_resize (img, 2, 2);
+ 
+-  scaled->flags |= FPI_IMAGE_PARTIAL | FPI_IMAGE_COLORS_INVERTED;
++  /* The assembled image is used at native scale: its ~10px ridge period is
++   * already in the matcher's expected band, and a 2x upscale only starves
++   * feature extraction. FPI_IMAGE_PARTIAL is not set since on these narrow
++   * strips it would cull most minutiae as perimeter points. Light smoothing
++   * suppresses sensor noise that otherwise creates spurious features. */
++  elanspi_smooth_image (img);
++  if (g_getenv ("ELANSPI_DEBUG_DUMP"))
++    elanspi_dump_image (img);
++  img->flags |= FPI_IMAGE_COLORS_INVERTED;
+ 
+   /* submit image */
+-  fpi_image_device_image_captured (FP_IMAGE_DEVICE (self), g_steal_pointer (&scaled));
++  fpi_image_device_image_captured (FP_IMAGE_DEVICE (self), g_steal_pointer (&img));
+ 
+   /* clean out frame data */
+   g_slist_free_full (g_steal_pointer (&self->fp_frame_list), g_free);
+@@ -1553,6 +1800,79 @@ elanspi_fp_capture_ssm_handler (FpiSsm *ssm, FpDevice *dev)
+     }
+ }
+ 
++static void
++elanspi_press_capture_ssm_handler (FpiSsm *ssm, FpDevice *dev)
++{
++  FpiDeviceElanSpi *self = FPI_DEVICE_ELANSPI (dev);
++  FpiSsm *chld = NULL;
++
++  if (self->deactivating)
++    {
++      fpi_ssm_mark_completed (ssm);
++      return;
++    }
++
++  switch (fpi_ssm_get_cur_state (ssm))
++    {
++    case ELANSPI_PRESS_WAIT_DOWN_CAPTURE:
++    case ELANSPI_PRESS_CAPTURE_FIRST:
++    case ELANSPI_PRESS_CAPTURE_SECOND:
++    case ELANSPI_PRESS_WAIT_UP_CAPTURE:
++      if (self->sensor_id == 0xe)
++        chld = fpi_ssm_new (dev, elanspi_capture_hv_handler,
++                            ELANSPI_CAPTHV_NSTATES);
++      else
++        chld = fpi_ssm_new (dev, elanspi_capture_old_handler,
++                            ELANSPI_CAPTOLD_NSTATES);
++      fpi_ssm_silence_debug (chld);
++      fpi_ssm_start_subsm (ssm, chld);
++      return;
++
++    case ELANSPI_PRESS_WAIT_DOWN_PROCESS:
++      if (!elanspi_check_waitupdown_done (self, ELANSPI_GUESS_FINGERPRINT))
++        {
++          fpi_ssm_jump_to_state (ssm, ELANSPI_PRESS_WAIT_DOWN_CAPTURE);
++          return;
++        }
++
++      self->finger_wait_debounce = 0;
++      fpi_ssm_jump_to_state_delayed (ssm, ELANSPI_PRESS_SETTLE,
++                                     ELANSPI_PRESS_SETTLE_DELAY);
++      return;
++
++    case ELANSPI_PRESS_SETTLE:
++      fpi_ssm_next_state (ssm);
++      return;
++
++    case ELANSPI_PRESS_PROCESS:
++      if (elanspi_guess_image (self, self->last_image) != ELANSPI_GUESS_FINGERPRINT)
++        {
++          self->finger_wait_debounce = 0;
++          fpi_ssm_jump_to_state (ssm, ELANSPI_PRESS_WAIT_DOWN_CAPTURE);
++          return;
++        }
++      self->wait_up_retries = 0;
++      fpi_image_device_report_finger_status (FP_IMAGE_DEVICE (self), TRUE);
++      elanspi_press_submit_image (self);
++      fpi_ssm_next_state (ssm);
++      return;
++
++    case ELANSPI_PRESS_WAIT_UP_PROCESS:
++      self->wait_up_retries += 1;
++      if (self->wait_up_retries < 200 &&
++          !elanspi_check_waitupdown_done (self, ELANSPI_GUESS_EMPTY))
++        {
++          fpi_ssm_jump_to_state (ssm, ELANSPI_PRESS_WAIT_UP_CAPTURE);
++          return;
++        }
++
++      self->capturing = FALSE;
++      fpi_image_device_report_finger_status (FP_IMAGE_DEVICE (self), FALSE);
++      fpi_ssm_mark_completed (ssm);
++      return;
++    }
++}
++
+ static void
+ elanspi_open (FpImageDevice *dev)
+ {
+@@ -1648,6 +1968,7 @@ static void
+ elanspi_change_state (FpImageDevice *dev, FpiImageDeviceState state)
+ {
+   FpiDeviceElanSpi *self = FPI_DEVICE_ELANSPI (dev);
++  FpiSsm *ssm = NULL;
+ 
+   if (state == FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
+     {
+@@ -1655,10 +1976,15 @@ elanspi_change_state (FpImageDevice *dev, FpiImageDeviceState state)
+ 
+       /* start capturer */
+       self->capturing = TRUE;
+-      fpi_ssm_start (fpi_ssm_new (FP_DEVICE (dev),
+-                                  elanspi_fp_capture_ssm_handler,
+-                                  ELANSPI_FPCAPT_NSTATES),
+-                     elanspi_fp_capture_finish);
++      if (self->press_mode)
++        ssm = fpi_ssm_new (FP_DEVICE (dev),
++                           elanspi_press_capture_ssm_handler,
++                           ELANSPI_PRESS_NSTATES);
++      else
++        ssm = fpi_ssm_new (FP_DEVICE (dev),
++                           elanspi_fp_capture_ssm_handler,
++                           ELANSPI_FPCAPT_NSTATES);
++      fpi_ssm_start (ssm, elanspi_fp_capture_finish);
+ 
+       fp_dbg ("<change_state> started capturer");
+     }
+@@ -1673,6 +1999,7 @@ fpi_device_elanspi_init (FpiDeviceElanSpi *self)
+ {
+   self->spi_fd = -1;
+   self->sensor_id = 0xff;
++  self->press_mode = FALSE;
+ }
+ 
+ static void
+@@ -1698,10 +2025,14 @@ fpi_device_elanspi_class_init (FpiDeviceElanSpiClass *klass)
+   dev_class->full_name = "ElanTech Embedded Fingerprint Sensor";
+   dev_class->type = FP_DEVICE_TYPE_UDEV;
+   dev_class->id_table = elanspi_id_table;
+-  dev_class->scan_type = FP_SCAN_TYPE_SWIPE;
+-  dev_class->nr_enroll_stages = 7;       /* these sensors are very hit or miss, may as well record a few extras */
+-
+-  img_class->bz3_threshold = 24;
++  /* Local build for the ELAN7001 / 04F3:3087 (eFSA80SC) press sensor. */
++  dev_class->scan_type = FP_SCAN_TYPE_PRESS;
++  dev_class->nr_enroll_stages = 16;
++  dev_class->temp_hot_seconds = -1;      /* continuous SPI capture, no thermal model */
++
++  /* SIGFM (SIFT-based) matching with symmetric scoring + consensus. */
++  img_class->algorithm = FPI_DEVICE_ALGO_SIGFM;
++  img_class->bz3_threshold = 80;
+   img_class->img_open = elanspi_open;
+   img_class->activate = elanspi_activate;
+   img_class->deactivate = elanspi_deactivate;
+diff --git a/libfprint/drivers/elanspi.h b/libfprint/drivers/elanspi.h
+index a8d7319..49b2555 100644
+--- a/libfprint/drivers/elanspi.h
++++ b/libfprint/drivers/elanspi.h
+@@ -334,6 +334,7 @@ static const struct elanspi_regtable elanspi_calibration_table_new_page1 = {
+ #define ELANSPI_90RIGHT_ROTATE 3
+ 
+ #define ELANSPI_HV_FLIPPED 1
++#define ELANSPI_PRESS_MODE 4
+ 
+ #define ELANSPI_UDEV_TYPES FPI_DEVICE_UDEV_SUBTYPE_SPIDEV | FPI_DEVICE_UDEV_SUBTYPE_HIDRAW
+ #define ELANSPI_TP_VID 0x04f3
+@@ -341,7 +342,7 @@ static const struct elanspi_regtable elanspi_calibration_table_new_page1 = {
+ // using checkargs ACPI:HIDPID
+ static const FpIdEntry elanspi_id_table[] = {
+   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3057}, .driver_data = ELANSPI_180_ROTATE},
+-  {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3087}, .driver_data = ELANSPI_180_ROTATE},
++  {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3087}, .driver_data = ELANSPI_180_ROTATE | ELANSPI_PRESS_MODE},
+   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x30c6}, .driver_data = ELANSPI_180_ROTATE},
+   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN70A1", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3134}, .driver_data = ELANSPI_90LEFT_ROTATE},
+   {.udev_types = ELANSPI_UDEV_TYPES, .spi_acpi_id = "ELAN7001", .hid_id = {.vid = ELANSPI_TP_VID, .pid = 0x3148}, .driver_data = ELANSPI_180_ROTATE},
+@@ -363,18 +364,19 @@ static const FpIdEntry elanspi_id_table[] = {
+ #define ELANSPI_MAX_REAL_INVALID_PERCENT 3
+ 
+ #define ELANSPI_MIN_REAL_STDDEV (592 * 592)
+-#define ELANSPI_MAX_EMPTY_STDDEV (350 * 350)
++#define ELANSPI_MAX_EMPTY_STDDEV (300 * 300)
+ 
+ #define ELANSPI_MIN_FRAMES_DEBOUNCE 2
+ 
+ #define ELANSPI_SWIPE_FRAMES_DISCARD 1
+ #define ELANSPI_MIN_FRAMES_SWIPE (7 + ELANSPI_SWIPE_FRAMES_DISCARD)
+-#define ELANSPI_MAX_FRAMES_SWIPE (20 + ELANSPI_SWIPE_FRAMES_DISCARD)
++#define ELANSPI_MAX_FRAMES_SWIPE (15 + ELANSPI_SWIPE_FRAMES_DISCARD)
+ 
+ #define ELANSPI_MAX_FRAME_HEIGHT 43
+ #define ELANSPI_MIN_FRAME_TO_FRAME_DIFF (250 * 250)
+ 
+ #define ELANSPI_HV_SENSOR_FRAME_DELAY 23
++#define ELANSPI_PRESS_SETTLE_DELAY 100
+ 
+ #define ELANSPI_OTP_TIMEOUT_USEC (12 * 1000)
+ 
+diff --git a/libfprint/fp-image.c b/libfprint/fp-image.c
+index 2303f6a..4b34762 100644
+--- a/libfprint/fp-image.c
++++ b/libfprint/fp-image.c
+@@ -312,6 +312,14 @@ fp_image_sigfm_extract_thread_func (GTask * task, void * src_obj,
+   ExtractSigfmData * data = task_data;
+   GTimer * timer = g_timer_new ();
+ 
++  if (!sigfm_check_quality (data->image, data->width, data->height))
++    {
++      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_FAILED,
++                               "Poor contact or noisy capture");
++      g_object_unref (task);
++      return;
++    }
++
+   data->sigfm_info = sigfm_extract (data->image, data->width, data->height);
+   g_timer_stop (timer);
+   fp_dbg ("sigfm extract completed in %f secs", g_timer_elapsed (timer, NULL));
+diff --git a/libfprint/fpi-print.c b/libfprint/fpi-print.c
+index 4368b82..c5e1fc0 100644
+--- a/libfprint/fpi-print.c
++++ b/libfprint/fpi-print.c
+@@ -295,19 +295,37 @@ fpi_print_sigfm_match (FpPrint * template, FpPrint * print,
+       return FPI_MATCH_ERROR;
+     }
+   SigfmImgInfo * against = g_ptr_array_index (print->prints, 0);
++  int best = 0;
++  int second = 0;
+   for (int i = 0; i != template->prints->len; ++i)
+     {
+       SigfmImgInfo * pinfo = g_ptr_array_index (template->prints, i);
+-      int score = sigfm_match_score (pinfo, against);
+-      if (score < 0)
++      int s1 = sigfm_match_score (pinfo, against);
++      int s2 = sigfm_match_score (against, pinfo);
++      if (s1 < 0 || s2 < 0)
+         {
+           *error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+                                              "error in sigfm_match_score");
+           return FPI_MATCH_ERROR;
+         }
+-      fp_dbg ("sigfm score %d/%d", score, bz3_threshold);
++      int score = MAX (s1, s2);
++      fp_dbg ("sigfm score %d (fwd=%d rev=%d)/%d", score, s1, s2, bz3_threshold);
+       if (score >= bz3_threshold)
+         return FPI_MATCH_SUCCESS;
++      if (score >= best)
++        {
++          second = best;
++          best = score;
++        }
++      else if (score > second)
++        {
++          second = score;
++        }
++    }
++  if (best >= 25 && second >= 15 && (best + second) >= 45)
++    {
++      fp_dbg ("sigfm consensus match: best=%d second=%d sum=%d", best, second, best + second);
++      return FPI_MATCH_SUCCESS;
+     }
+   return FPI_MATCH_FAIL;
+ }
+diff --git a/libfprint/sigfm/sigfm.cpp b/libfprint/sigfm/sigfm.cpp
+index 0781299..64939e1 100644
+--- a/libfprint/sigfm/sigfm.cpp
++++ b/libfprint/sigfm/sigfm.cpp
+@@ -114,16 +114,103 @@ SigfmImgInfo* sigfm_deserialize_binary(const unsigned char* bytes, int len)
+     }
+ }
+ 
++int sigfm_check_quality(const SigfmPix* pix, int width, int height)
++{
++    if (width > 120 || height > 120 || width < 40 || height < 40) {
++        return 1;
++    }
++    cv::Mat raw(height, width, CV_8UC1, const_cast<SigfmPix*>(pix));
++    cv::Mat f;
++    raw.convertTo(f, CV_32F);
++    cv::Scalar m, s;
++    cv::meanStdDev(f, m, s);
++
++    cv::Mat centered = f - m[0];
++    cv::Mat dft_in[2] = {centered, cv::Mat::zeros(f.size(), CV_32F)};
++    cv::Mat complex_in, dft_out;
++    cv::merge(dft_in, 2, complex_in);
++    cv::dft(complex_in, dft_out);
++    cv::Mat planes[2], mag2;
++    cv::split(dft_out, planes);
++    cv::magnitude(planes[0], planes[1], mag2);
++    cv::multiply(mag2, mag2, mag2);
++
++    const int cx = mag2.cols / 2;
++    const int cy = mag2.rows / 2;
++    cv::Mat q0(mag2, cv::Rect(0, 0, cx, cy)), q1(mag2, cv::Rect(cx, 0, cx, cy));
++    cv::Mat q2(mag2, cv::Rect(0, cy, cx, cy)), q3(mag2, cv::Rect(cx, cy, cx, cy));
++    cv::Mat tmp;
++    q0.copyTo(tmp); q3.copyTo(q0); tmp.copyTo(q3);
++    q1.copyTo(tmp); q2.copyTo(q1); tmp.copyTo(q2);
++
++    double total_e = 0.0, ridge_e = 0.0, axis_e = 0.0;
++    for (int y = 0; y < mag2.rows; y++) {
++        for (int x = 0; x < mag2.cols; x++) {
++            const int dy = y - cy, dx = x - cx;
++            const double r = std::hypot(dx, dy);
++            if (r < 1.5) continue;
++            const double e = mag2.at<float>(y, x);
++            total_e += e;
++            const bool on_axis = (std::abs(dx) <= 1 || std::abs(dy) <= 1);
++            if (!on_axis && r >= 5.5 && r <= 16.0) ridge_e += e;
++            if (on_axis) axis_e += e;
++        }
++    }
++
++    const double ridge_ratio = ridge_e / (total_e + 1e-6);
++    const double axis_ratio = axis_e / (total_e + 1e-6);
++    if (ridge_ratio < 0.20 || axis_ratio > 0.68) {
++        return 0;
++    }
++
++    // Require ridge contrast across all 4 quadrants after row/column destriping.
++    const int qw = width / 2, qh = height / 2;
++    for (int qy = 0; qy < 2; qy++) {
++        for (int qx = 0; qx < 2; qx++) {
++            cv::Mat qf;
++            raw(cv::Rect(qx * qw, qy * qh, qw, qh)).convertTo(qf, CV_32F);
++            cv::Mat rm, cm;
++            const cv::Scalar qg = cv::mean(qf);
++            cv::reduce(qf, rm, 1, cv::REDUCE_AVG);
++            for (int y = 0; y < qh; y++) qf.row(y) -= (rm.at<float>(y, 0) - static_cast<float>(qg[0]));
++            cv::reduce(qf, cm, 0, cv::REDUCE_AVG);
++            for (int x = 0; x < qw; x++) qf.col(x) -= (cm.at<float>(0, x) - static_cast<float>(qg[0]));
++            cv::GaussianBlur(qf, qf, cv::Size(3, 3), 0.85);
++            cv::Scalar qm, qs;
++            cv::meanStdDev(qf, qm, qs);
++            if (qs[0] < 24.0) {
++                return 0;
++            }
++        }
++    }
++    return 1;
++}
++
+ SigfmImgInfo* sigfm_extract(const SigfmPix* pix, int width, int height)
+ {
+     cv::Mat img;
+     img.create(height, width, CV_8UC1);
+     std::memcpy(img.data, pix, width * height);
++
++    if (width <= 120 && height <= 120) {
++        cv::Mat f, low;
++        img.convertTo(f, CV_32F);
++        cv::GaussianBlur(f, f, cv::Size(3, 3), 0.85);
++        cv::GaussianBlur(f, low, cv::Size(0, 0), 5.0);
++        f = f - low + 128.0f;
++        cv::normalize(f, img, 0, 255, cv::NORM_MINMAX, CV_8U);
++        cv::createCLAHE(2.0, cv::Size(8, 8))->apply(img, img);
++    }
++
+     const auto roi = cv::Mat::ones(cv::Size{img.size[1], img.size[0]}, CV_8UC1);
+     std::vector<cv::KeyPoint> pts;
+ 
+     cv::Mat descs;
+-    cv::SIFT::create()->detectAndCompute(img, roi, pts, descs);
++    if (width <= 120 && height <= 120) {
++        cv::SIFT::create(0, 3, 0.025, 20.0, 1.4)->detectAndCompute(img, roi, pts, descs);
++    } else {
++        cv::SIFT::create()->detectAndCompute(img, roi, pts, descs);
++    }
+ 
+     auto* info = new SigfmImgInfo{pts, descs};
+     return info;
+diff --git a/libfprint/sigfm/sigfm.hpp b/libfprint/sigfm/sigfm.hpp
+index 671a2b6..4253755 100644
+--- a/libfprint/sigfm/sigfm.hpp
++++ b/libfprint/sigfm/sigfm.hpp
+@@ -85,6 +85,14 @@ SigfmImgInfo* sigfm_deserialize_binary(const unsigned char* bytes, int len);
+ 
+ int sigfm_keypoints_count(SigfmImgInfo* info);
+ 
++/**
++ * @brief Check whether a small sensor capture has real ridge structure across
++ * the sensor rather than banding noise or weak partial contact.
++ *
++ * @return int 1 if acceptable, 0 if skewed/noisy/partial
++ */
++int sigfm_check_quality(const SigfmPix* pix, int width, int height);
++
+ /**
+  * @brief Copy an SigfmImgInfo
+  *
